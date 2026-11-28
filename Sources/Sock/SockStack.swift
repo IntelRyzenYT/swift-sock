@@ -8,7 +8,7 @@ public actor SockStack {
     
     nonisolated let acceptedSockets: AsyncStream<TCPSocket>
     
-    init(adapter: RawIPTransport) {
+    public init(adapter: RawIPTransport) {
         self.adapter = adapter
         var continuation: AsyncStream<TCPSocket>.Continuation!
         self.acceptedSockets = AsyncStream { continuation = $0 }
