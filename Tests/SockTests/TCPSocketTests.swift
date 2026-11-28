@@ -127,8 +127,6 @@ struct TCPSocketTests {
 
         try await establish(socket, adapter: adapter)
 
-        var iterator = socket.inboundData.makeAsyncIterator()
-
         let payload = Data("Hello from the other side".utf8)
 
         let segment = TCPSegment(
@@ -142,7 +140,7 @@ struct TCPSocketTests {
 
         await socket.receive(segment)
 
-        let received = await iterator.next()
+        let received = await socket.read()
         #expect(received == payload)
     }
 

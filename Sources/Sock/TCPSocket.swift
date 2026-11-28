@@ -10,7 +10,8 @@ public actor TCPSocket {
     private var state: State = .closed
     private var sndNxt: UInt32 = UInt32.random(in: 1...UInt32.max)
     private var rcvNxt: UInt32 = 0
-    private var inboundContinuation: AsyncStream<Data>.Continuation?
+    private let inboundContinuation: AsyncStream<Data>.Continuation?
+    private let reader: TCPReader
     
     nonisolated let inboundData: AsyncStream<Data>
     
@@ -22,6 +23,7 @@ public actor TCPSocket {
         var continuation: AsyncStream<Data>.Continuation!
         self.inboundData = AsyncStream { continuation = $0 }
         self.inboundContinuation = continuation
+        self.reader = TCPReader()
     }
     
     func initiateHandshake() async throws {
@@ -48,13 +50,17 @@ public actor TCPSocket {
         }
     }
     
+    public func read() async -> Data? {
+       return await reader.read()
+    }
+    
     public func close() async {
         guard state == .established || state == .closeWait else { return }
         state = (state == .established) ? .finWait1 : .lastAck
         try? await transmit(flags: [.fin, .ack])
     }
     
-    public func receive(_ segment: TCPSegment) async {
+    func receive(_ segment: TCPSegment) async {
         if segment.flags.contains(.rst) {
             await terminate()
             return
@@ -97,8 +103,11 @@ public actor TCPSocket {
     
     private func handlePayload(_ segment: TCPSegment) async {
         guard !segment.payload.isEmpty, segment.seq == rcvNxt else { return }
+
         rcvNxt &+= UInt32(segment.payload.count)
-        inboundContinuation?.yield(segment.payload)
+
+        await reader.yield(segment.payload)
+
         try? await transmit(flags: [.ack])
     }
     
