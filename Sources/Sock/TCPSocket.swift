@@ -1,0 +1,137 @@
+import Foundation
+
+public actor TCPSocket {
+    enum State { case closed, listen, synSent, synReceived, established, finWait1, closeWait, lastAck }
+    
+    let key: TCPFlowKey
+    private let adapter: RawIPTransport
+    private let onClose: @Sendable () async -> Void
+    
+    private var state: State = .closed
+    private var sndNxt: UInt32 = UInt32.random(in: 1...UInt32.max)
+    private var rcvNxt: UInt32 = 0
+    private var inboundContinuation: AsyncStream<Data>.Continuation?
+    
+    nonisolated let inboundData: AsyncStream<Data>
+    
+    init(key: TCPFlowKey, adapter: RawIPTransport, onClose: @escaping @Sendable () async -> Void) {
+        self.key = key
+        self.adapter = adapter
+        self.onClose = onClose
+        
+        var continuation: AsyncStream<Data>.Continuation!
+        self.inboundData = AsyncStream { continuation = $0 }
+        self.inboundContinuation = continuation
+    }
+    
+    func initiateHandshake() async throws {
+        state = .synSent
+        try await transmit(flags: [.syn])
+    }
+    
+    func acceptHandshake(synSegment: TCPSegment) async {
+        rcvNxt = synSegment.seq &+ 1
+        state = .synReceived
+        try? await transmit(flags: [.syn, .ack])
+    }
+    
+    func write(_ data: Data) async throws {
+        guard state == .established, !data.isEmpty else { return }
+        //segment data by MSS before sending
+        let mss = 1460
+        var offset = data.startIndex
+        while offset < data.endIndex {
+            let end = min(offset + mss, data.endIndex)
+            let chunk = Data(data[offset..<end])
+            try await transmit(flags: [.psh, .ack], payload: chunk)
+            offset = end
+        }
+    }
+    
+    func close() async {
+        guard state == .established || state == .closeWait else { return }
+        state = (state == .established) ? .finWait1 : .lastAck
+        try? await transmit(flags: [.fin, .ack])
+    }
+    
+    func receive(_ segment: TCPSegment) async {
+        if segment.flags.contains(.rst) {
+            await terminate()
+            return
+        }
+        
+        switch state {
+        case .synSent:
+            if segment.flags.contains([.syn, .ack]), segment.ack == sndNxt {
+                rcvNxt = segment.seq &+ 1
+                state = .established
+                try? await transmit(flags: [.ack])
+            }
+            
+        case .synReceived:
+            if segment.flags.contains(.ack), segment.ack == sndNxt {
+                state = .established
+                if !segment.payload.isEmpty {
+                    await handlePayload(segment)
+                }
+            }
+            
+        case .established:
+            await handlePayload(segment)
+            if segment.flags.contains(.fin) {
+                rcvNxt &+= 1
+                state = .closeWait
+                try? await transmit(flags: [.ack])
+                inboundContinuation?.finish()
+            }
+            
+        case .finWait1, .lastAck:
+            if segment.flags.contains(.ack) {
+                await terminate()
+            }
+            
+        default:
+            break
+        }
+    }
+    
+    private func handlePayload(_ segment: TCPSegment) async {
+        guard !segment.payload.isEmpty, segment.seq == rcvNxt else { return }
+        rcvNxt &+= UInt32(segment.payload.count)
+        inboundContinuation?.yield(segment.payload)
+        try? await transmit(flags: [.ack])
+    }
+    
+    private func transmit(flags: TCPSegment.TCPFlags, payload: Data = Data()) async throws {
+        let segment = TCPSegment(
+            srcPort: key.localPort,
+            dstPort: key.remotePort,
+            seq: sndNxt,
+            ack: rcvNxt,
+            flags: flags,
+            payload: payload
+        )
+        
+        if flags.contains(.syn) || flags.contains(.fin) { sndNxt &+= 1 }
+        sndNxt &+= UInt32(payload.count)
+        
+        let tcpBytes = segment.serialize(srcIP: key.localIP.bytes, dstIP: key.remoteIP.bytes)
+
+        let ipPacket: any IPPacket
+        switch (key.localIP, key.remoteIP) {
+        case let (.ipv4(localIP), .ipv4(remoteIP)):
+            ipPacket = IPv4Packet(srcIP: localIP, dstIP: remoteIP, protocolNumber: 6, payload: tcpBytes)
+        case let (.ipv6(localIP), .ipv6(remoteIP)):
+            ipPacket = IPv6Packet(srcIP: localIP, dstIP: remoteIP, protocolNumber: 6, payload: tcpBytes)
+        default:
+            throw SockStackError.addressFamilyMismatch
+        }
+        try await adapter.sendPacket(ipPacket.serialize())
+    }
+    
+    private func terminate() async {
+        state = .closed
+        inboundContinuation?.finish()
+        await onClose()
+    }
+}
