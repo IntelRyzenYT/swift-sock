@@ -21,5 +21,6 @@ let package = Package(
                 .enableUpcomingFeature("ApproachableConcurrency"),
             ],
         ),
+        .testTarget(name: "SockTests", dependencies: ["Sock"])
     ]
 )
