@@ -35,7 +35,7 @@ public actor TCPSocket {
         try? await transmit(flags: [.syn, .ack])
     }
     
-    func write(_ data: Data) async throws {
+    public func write(_ data: Data) async throws {
         guard state == .established, !data.isEmpty else { return }
         //segment data by MSS before sending
         let mss = 1460
@@ -48,13 +48,13 @@ public actor TCPSocket {
         }
     }
     
-    func close() async {
+    public func close() async {
         guard state == .established || state == .closeWait else { return }
         state = (state == .established) ? .finWait1 : .lastAck
         try? await transmit(flags: [.fin, .ack])
     }
     
-    func receive(_ segment: TCPSegment) async {
+    public func receive(_ segment: TCPSegment) async {
         if segment.flags.contains(.rst) {
             await terminate()
             return
