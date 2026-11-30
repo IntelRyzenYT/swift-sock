@@ -135,7 +135,7 @@ public actor TCPSocket {
         default:
             throw SockStackError.addressFamilyMismatch
         }
-        try await adapter.send(ipPacket.serialize())
+        try await adapter.write(ipPacket.serialize())
     }
     
     private func terminate() async {

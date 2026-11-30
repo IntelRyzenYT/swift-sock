@@ -17,7 +17,7 @@ struct RawIPTransportTests {
         let transport = try NetworkIPTransport(hostIP: loopbackIP, hostPort: server.port)
 
         let payload = Data("Hello, TCP transport!".utf8)
-        try await transport.send(payload)
+        try await transport.write(payload)
 
         let received = try await transport.read()
 
@@ -36,12 +36,16 @@ struct RawIPTransportTests {
         var expectedBytes = Data()
         for msg in messages {
             expectedBytes.append(msg)
-            try await transport.send(msg)
+            try await transport.write(msg)
         }
         
         var receivedBytes = Data()
         while receivedBytes.count < expectedBytes.count {
-            receivedBytes.append(try await transport.read())
+            guard let packet = try await transport.read() else {
+                Issue.record("Expected transport to keep the stream open")
+                break
+            }
+            receivedBytes.append(packet)
         }
 
         #expect(receivedBytes == expectedBytes)
@@ -53,16 +57,12 @@ struct RawIPTransportTests {
         let loopbackIP = IPv4Address(0x7F000001)
         let transport = try NetworkIPTransport(hostIP: loopbackIP, hostPort: server.port)
         
-        try await transport.send(Data([0x01]))
+        try await transport.write(Data([0x01]))
         _ = try await transport.read()
         
         server.stop()
 
-        do {
-            _ = try await transport.read()
-            Issue.record("Expected the transport read to fail after the server disconnected")
-        } catch {
-            #expect(error is NetworkIPTransport.TransportError)
-        }
+        let disconnectedPacket = try await transport.read()
+        #expect(disconnectedPacket == nil)
     }
 }

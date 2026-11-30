@@ -261,11 +261,11 @@ private actor RecordingTransport: RawIPTransport {
 
     private var packets: [Data] = []
 
-    func read() async throws -> Data {
-        Data()
+    func read() async throws -> Data? {
+        nil
     }
 
-    func send(_ packet: Data) async throws {
+    func write(_ packet: Data) async throws {
         packets.append(packet)
     }
 

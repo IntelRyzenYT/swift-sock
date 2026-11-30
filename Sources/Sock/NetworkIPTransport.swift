@@ -41,7 +41,20 @@ public struct NetworkIPTransport: RawIPTransport, Sendable {
         }
     }
 
+    private final class ReceiveHandle: @unchecked Sendable {
+        var iterator: AsyncThrowingStream<Data, Error>.Iterator
+
+        init(stream: AsyncThrowingStream<Data, Error>) {
+            iterator = stream.makeAsyncIterator()
+        }
+
+        func next() async throws -> Data? {
+            try await iterator.next()
+        }
+    }
+
     private let handle: ConnectionHandle
+    private let receiveHandle: ReceiveHandle
     public let incomingPackets: AsyncThrowingStream<Data, Error>
 
     public init(hostIP: any IPAddress, hostPort: UInt16) throws {
@@ -115,9 +128,10 @@ public struct NetworkIPTransport: RawIPTransport, Sendable {
             connection.start(queue: queue)
             scheduleReceive()
         }
+        self.receiveHandle = ReceiveHandle(stream: incomingPackets)
     }
 
-    public func send(_ packet: Data) async throws {
+    public func write(_ packet: Data) async throws {
         guard !packet.isEmpty else { return }
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -134,11 +148,7 @@ public struct NetworkIPTransport: RawIPTransport, Sendable {
         }
     }
 
-    public func read() async throws -> Data {
-        var iterator = incomingPackets.makeAsyncIterator()
-        guard let packet = try await iterator.next() else {
-            throw TransportError.connectionCancelled
-        }
-        return packet
+    public func read() async throws -> Data? {
+        try await receiveHandle.next()
     }
 }

@@ -22,7 +22,10 @@ public actor SockStack {
 
             while !Task.isCancelled {
                 do {
-                    let rawPacket = try await adapter.read()
+                    guard let rawPacket = try await adapter.read() else {
+                        await self.shutdown()
+                        return
+                    }
                     await self.route(rawPacket)
                 } catch {
                     await self.shutdown()
@@ -91,7 +94,7 @@ public actor SockStack {
         default:
             return
         }
-        try? await adapter.send(ip.serialize())
+        try? await adapter.write(ip.serialize())
     }
 
     private func removeSocket(for key: TCPFlowKey) {
