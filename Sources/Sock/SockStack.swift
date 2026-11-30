@@ -19,13 +19,15 @@ public actor SockStack {
         guard receiveTask == nil else { return }
         receiveTask = Task { [weak self] in
             guard let self = self else { return }
-            
-            do {
-                for try await rawPacket in adapter.incomingPackets {
+
+            while !Task.isCancelled {
+                do {
+                    let rawPacket = try await adapter.read()
                     await self.route(rawPacket)
+                } catch {
+                    await self.shutdown()
+                    return
                 }
-            } catch {
-                await self.shutdown()
             }
         }
     }
@@ -89,7 +91,7 @@ public actor SockStack {
         default:
             return
         }
-        try? await adapter.sendPacket(ip.serialize())
+        try? await adapter.send(ip.serialize())
     }
 
     private func removeSocket(for key: TCPFlowKey) {

@@ -117,7 +117,7 @@ public struct NetworkIPTransport: RawIPTransport, Sendable {
         }
     }
 
-    public func sendPacket(_ packet: Data) async throws {
+    public func send(_ packet: Data) async throws {
         guard !packet.isEmpty else { return }
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -132,5 +132,13 @@ public struct NetworkIPTransport: RawIPTransport, Sendable {
                 }
             )
         }
+    }
+
+    public func read() async throws -> Data {
+        var iterator = incomingPackets.makeAsyncIterator()
+        guard let packet = try await iterator.next() else {
+            throw TransportError.connectionCancelled
+        }
+        return packet
     }
 }

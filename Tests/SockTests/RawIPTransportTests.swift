@@ -17,10 +17,9 @@ struct RawIPTransportTests {
         let transport = try NetworkIPTransport(hostIP: loopbackIP, hostPort: server.port)
 
         let payload = Data("Hello, TCP transport!".utf8)
-        try await transport.sendPacket(payload)
+        try await transport.send(payload)
 
-        var iterator = transport.incomingPackets.makeAsyncIterator()
-        let received = try await iterator.next()
+        let received = try await transport.read()
 
         #expect(received == payload)
     }
@@ -37,15 +36,12 @@ struct RawIPTransportTests {
         var expectedBytes = Data()
         for msg in messages {
             expectedBytes.append(msg)
-            try await transport.sendPacket(msg)
+            try await transport.send(msg)
         }
         
         var receivedBytes = Data()
-        for try await chunk in transport.incomingPackets {
-            receivedBytes.append(chunk)
-            if receivedBytes.count >= expectedBytes.count {
-                break
-            }
+        while receivedBytes.count < expectedBytes.count {
+            receivedBytes.append(try await transport.read())
         }
 
         #expect(receivedBytes == expectedBytes)
@@ -57,14 +53,16 @@ struct RawIPTransportTests {
         let loopbackIP = IPv4Address(0x7F000001)
         let transport = try NetworkIPTransport(hostIP: loopbackIP, hostPort: server.port)
         
-        try await transport.sendPacket(Data([0x01]))
-        var iterator = transport.incomingPackets.makeAsyncIterator()
-        _ = try await iterator.next()
-        
+        try await transport.send(Data([0x01]))
+        _ = try await transport.read()
         
         server.stop()
-        
-        let nextChunk = try await iterator.next()
-        #expect(nextChunk == nil)
+
+        do {
+            _ = try await transport.read()
+            Issue.record("Expected the transport read to fail after the server disconnected")
+        } catch {
+            #expect(error is NetworkIPTransport.TransportError)
+        }
     }
 }
