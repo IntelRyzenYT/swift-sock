@@ -12,6 +12,8 @@ public actor TCPSocket {
     private var rcvNxt: UInt32 = 0
     private let inboundContinuation: AsyncStream<Data>.Continuation?
     private let reader: TCPReader
+    private var connectionContinuation: CheckedContinuation<Void, Error>?
+    private var connectionTimeoutTask: Task<Void, Never>?
     
     nonisolated let inboundData: AsyncStream<Data>
     
@@ -31,6 +33,27 @@ public actor TCPSocket {
         try await transmit(flags: [.syn])
     }
     
+    func waitUntilEstablished(timeout: Duration = .seconds(10)) async throws {
+        if state == .established {
+            return
+        }
+        guard state == .synSent || state == .synReceived else {
+            throw SockStackError.connectionClosed
+        }
+
+        try await withCheckedThrowingContinuation { continuation in
+            connectionContinuation = continuation
+            connectionTimeoutTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: timeout)
+                } catch {
+                    return
+                }
+                await self?.connectionTimedOut()
+            }
+        }
+    }
+
     func acceptHandshake(synSegment: TCPSegment) async {
         rcvNxt = synSegment.seq &+ 1
         state = .synReceived
@@ -38,7 +61,10 @@ public actor TCPSocket {
     }
     
     public func write(_ data: Data) async throws {
-        guard state == .established, !data.isEmpty else { return }
+        guard !data.isEmpty else { return }
+        guard state == .established else {
+            throw SockStackError.connectionNotEstablished
+        }
         //segment data by MSS before sending
         let mss = 1460
         var offset = data.startIndex
@@ -70,13 +96,13 @@ public actor TCPSocket {
         case .synSent:
             if segment.flags.contains([.syn, .ack]), segment.ack == sndNxt {
                 rcvNxt = segment.seq &+ 1
-                state = .established
                 try? await transmit(flags: [.ack])
+                markEstablished()
             }
             
         case .synReceived:
             if segment.flags.contains(.ack), segment.ack == sndNxt {
-                state = .established
+                markEstablished()
                 if !segment.payload.isEmpty {
                     await handlePayload(segment)
                 }
@@ -138,8 +164,27 @@ public actor TCPSocket {
         try await adapter.write(ipPacket.serialize())
     }
     
-    private func terminate() async {
+    private func markEstablished() {
+        state = .established
+        connectionTimeoutTask?.cancel()
+        connectionTimeoutTask = nil
+        let continuation = connectionContinuation
+        connectionContinuation = nil
+        continuation?.resume()
+    }
+
+    private func connectionTimedOut() async {
+        guard state == .synSent || state == .synReceived else { return }
+        await terminate(error: SockStackError.connectionTimedOut)
+    }
+
+    private func terminate(error: Error = SockStackError.connectionClosed) async {
         state = .closed
+        connectionTimeoutTask?.cancel()
+        connectionTimeoutTask = nil
+        let continuation = connectionContinuation
+        connectionContinuation = nil
+        continuation?.resume(throwing: error)
         inboundContinuation?.finish()
         await onClose()
     }

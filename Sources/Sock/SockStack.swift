@@ -43,8 +43,14 @@ public actor SockStack {
             await self?.removeSocket(for: key)
         })
         sockets[key] = socket
-        try await socket.initiateHandshake()
-        return socket
+        do {
+            try await socket.initiateHandshake()
+            try await socket.waitUntilEstablished()
+            return socket
+        } catch {
+            sockets.removeValue(forKey: key)
+            throw error
+        }
     }
 
     public func connect(localIP: UInt32, localPort: UInt16, remoteIP: UInt32, remotePort: UInt16) async throws -> TCPSocket {
