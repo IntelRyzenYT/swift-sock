@@ -14,6 +14,26 @@ public actor TCPSocket {
     private let reader: TCPReader
     private var connectionContinuation: CheckedContinuation<Void, Error>?
     private var connectionTimeoutTask: Task<Void, Never>?
+
+    private struct PendingSegment {
+        let seq: UInt32
+        let payload: Data
+        var sentAt: ContinuousClock.Instant
+        var retries = 0
+    }
+
+    private static let mss = 1460
+    private static let minimumRTO: Duration = .milliseconds(300)
+    private static let maximumRTO: Duration = .seconds(5)
+    private static let maximumRetries = 8
+
+    private var sndUna: UInt32 = 0
+    private var sndWnd: UInt32 = UInt32(TCPSocket.mss)
+    private var pending: [PendingSegment] = []
+    private var duplicateAcks = 0
+    private var rto: Duration = TCPSocket.minimumRTO
+    private var windowWaiters: [CheckedContinuation<Void, Error>] = []
+    private var retransmitTask: Task<Void, Never>?
     
     nonisolated let inboundData: AsyncStream<Data>
     
@@ -66,14 +86,88 @@ public actor TCPSocket {
             throw SockStackError.connectionNotEstablished
         }
         //segment data by MSS before sending
-        let mss = 1460
         var offset = data.startIndex
         while offset < data.endIndex {
-            let end = min(offset + mss, data.endIndex)
+            let end = min(offset + Self.mss, data.endIndex)
             let chunk = Data(data[offset..<end])
+            try await waitForWindow(chunk.count)
+            let seq = sndNxt
             try await transmit(flags: [.psh, .ack], payload: chunk)
+            pending.append(PendingSegment(seq: seq, payload: chunk, sentAt: .now))
             offset = end
         }
+    }
+
+    private var bytesInFlight: UInt32 { sndNxt &- sndUna }
+
+    private func waitForWindow(_ count: Int) async throws {
+        while state == .established || state == .closeWait {
+            if bytesInFlight == 0 || bytesInFlight &+ UInt32(count) <= sndWnd {
+                return
+            }
+            try await withCheckedThrowingContinuation { windowWaiters.append($0) }
+        }
+        throw SockStackError.connectionClosed
+    }
+
+    private func wakeWindowWaiters(throwing error: Error? = nil) {
+        let waiters = windowWaiters
+        windowWaiters.removeAll()
+        for waiter in waiters {
+            if let error {
+                waiter.resume(throwing: error)
+            } else {
+                waiter.resume()
+            }
+        }
+    }
+
+    private func handleAck(_ segment: TCPSegment) {
+        guard segment.flags.contains(.ack) else { return }
+        sndWnd = UInt32(segment.windowSize)
+        let advanced = Int32(bitPattern: segment.ack &- sndUna)
+        let ahead = Int32(bitPattern: sndNxt &- segment.ack)
+
+        if advanced > 0 && ahead >= 0 {
+            sndUna = segment.ack
+            pending.removeAll { Int32(bitPattern: segment.ack &- ($0.seq &+ UInt32($0.payload.count))) >= 0 }
+            duplicateAcks = 0
+            rto = Self.minimumRTO
+        } else if advanced == 0 && segment.payload.isEmpty && !pending.isEmpty {
+            duplicateAcks += 1
+            if duplicateAcks == 3 {
+                Task { await self.retransmitOldest() }
+            }
+        }
+        wakeWindowWaiters()
+    }
+
+    private func startRetransmitTimer() {
+        retransmitTask?.cancel()
+        retransmitTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                await self?.checkRetransmit()
+            }
+        }
+    }
+
+    private func checkRetransmit() async {
+        guard let oldest = pending.first, ContinuousClock.now - oldest.sentAt >= rto else { return }
+        guard oldest.retries < Self.maximumRetries else {
+            await terminate(error: SockStackError.connectionTimedOut)
+            return
+        }
+        rto = min(rto * 2, Self.maximumRTO)
+        await retransmitOldest()
+    }
+
+    private func retransmitOldest() async {
+        guard !pending.isEmpty else { return }
+        pending[0].retries += 1
+        pending[0].sentAt = .now
+        let segment = pending[0]
+        try? await send(seq: segment.seq, flags: [.psh, .ack], payload: segment.payload)
     }
     
     public func read() async -> Data? {
@@ -96,19 +190,25 @@ public actor TCPSocket {
         case .synSent:
             if segment.flags.contains([.syn, .ack]), segment.ack == sndNxt {
                 rcvNxt = segment.seq &+ 1
+                sndUna = sndNxt
+                sndWnd = UInt32(segment.windowSize)
                 try? await transmit(flags: [.ack])
                 markEstablished()
             }
             
         case .synReceived:
             if segment.flags.contains(.ack), segment.ack == sndNxt {
+                sndUna = sndNxt
+                sndWnd = UInt32(segment.windowSize)
                 markEstablished()
                 if !segment.payload.isEmpty {
                     await handlePayload(segment)
                 }
             }
             
-        case .established:
+        case .established, .closeWait:
+            handleAck(segment)
+            guard state == .established else { break }
             await handlePayload(segment)
             if segment.flags.contains(.fin) {
                 rcvNxt &+= 1
@@ -138,18 +238,22 @@ public actor TCPSocket {
     }
     
     private func transmit(flags: TCPSegment.TCPFlags, payload: Data = Data()) async throws {
+        let seq = sndNxt
+        if flags.contains(.syn) || flags.contains(.fin) { sndNxt &+= 1 }
+        sndNxt &+= UInt32(payload.count)
+        try await send(seq: seq, flags: flags, payload: payload)
+    }
+
+    private func send(seq: UInt32, flags: TCPSegment.TCPFlags, payload: Data) async throws {
         let segment = TCPSegment(
             srcPort: key.localPort,
             dstPort: key.remotePort,
-            seq: sndNxt,
+            seq: seq,
             ack: rcvNxt,
             flags: flags,
             payload: payload
         )
-        
-        if flags.contains(.syn) || flags.contains(.fin) { sndNxt &+= 1 }
-        sndNxt &+= UInt32(payload.count)
-        
+
         let tcpBytes = segment.serialize(srcIP: key.localIP.bytes, dstIP: key.remoteIP.bytes)
 
         let ipPacket: any IPPacket
@@ -166,6 +270,7 @@ public actor TCPSocket {
     
     private func markEstablished() {
         state = .established
+        startRetransmitTimer()
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = nil
         let continuation = connectionContinuation
@@ -180,6 +285,10 @@ public actor TCPSocket {
 
     private func terminate(error: Error = SockStackError.connectionClosed) async {
         state = .closed
+        retransmitTask?.cancel()
+        retransmitTask = nil
+        pending.removeAll()
+        wakeWindowWaiters(throwing: error)
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = nil
         let continuation = connectionContinuation
