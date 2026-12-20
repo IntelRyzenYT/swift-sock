@@ -19,7 +19,7 @@ let package = Package(
             name: "Sock",
             swiftSettings: [
                 .enableUpcomingFeature("ApproachableConcurrency"),
-            ],
+            ]
         ),
         .testTarget(name: "SockTests", dependencies: ["Sock"])
     ]
